@@ -1013,13 +1013,15 @@ def compute_starts(args: argparse.Namespace, tracks: list[Track], probe: Probe
     silences = (detect_silence(Path(args.input_file), probe.duration, min_len=args.min_silence)
                 if args.detect_silence else None)
     starts, notes, unpinned = snap_boundaries(starts, silences, args.snap_window, pins)
+    multi_disc = len({t.disc for t in tracks}) > 1
     for i, (track, start, note) in enumerate(zip(tracks, starts, notes)):
         if silences is not None and note.startswith("no silence"):
-            msg = f"no silence within ±{args.snap_window:g}s of track {track.number} start ({fmt_time(start)})"
+            label = f"{track.disc}-{track.number}" if multi_disc else str(track.number)
+            msg = f"no silence within ±{args.snap_window:g}s of track {label} start ({fmt_time(start)})"
             gap = nearest_silence_end(start, silences, HINT_RANGE, starts[i - 1])
             if gap is not None:
                 msg += (f". Nearest gap ends at {fmt_time(gap)} ({gap - start:+.1f}s). "
-                        f"Pin it with --start {track.number}={fmt_time(gap)}")
+                        f"Pin it with --start {label}={fmt_time(gap)}")
             warn(msg)
 
     for i, (track, start) in enumerate(zip(tracks, starts)):
@@ -1034,8 +1036,9 @@ def resolve_pins(pins: list[tuple[str, float]], tracks: list[Track]) -> dict[int
     """Map --start track keys ("10" or "2-10") to indexes in the selected tracks."""
     out: dict[int, float] = {}
     for key, seconds in pins:
+        disc, _, number = key.rpartition("-")
         matches = [i for i, t in enumerate(tracks)
-                   if key in (str(t.number), f"{t.disc}-{t.number}")]
+                   if t.number == int(number) and (not disc or t.disc == int(disc))]
         if not matches:
             raise AppError(f"--start {key}: no such track")
         if len(matches) > 1:
