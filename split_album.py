@@ -1060,6 +1060,22 @@ def gather_mb_genres(release: Release) -> list[str]:
     return []
 
 
+def pick_genre(args: argparse.Namespace, release: Release, cfg: GenreConfig
+               ) -> tuple[str, dict[str, Any] | None, list[str]]:
+    """Genre from --genre, else Discogs, else MusicBrainz. Returns (genre, discogs, mb_genres)."""
+    if args.genre:
+        return args.genre, None, []
+    discogs = resolve_discogs(args.discogs_release, release, args.yes)
+    mb_genres = gather_mb_genres(release) if discogs is None or not discogs.get("styles") else []
+    result = resolve_genre(discogs.get("genres", []) if discogs else [],
+                           discogs.get("styles", []) if discogs else [],
+                           mb_genres, cfg, release.year or (discogs or {}).get("year"), args.decade)
+    for w in result.warnings:
+        warn(w)
+    genre = confirm_genre(result, cfg, args.genres_file, not (args.yes or args.dry_run))
+    return genre, discogs, mb_genres
+
+
 def build_tags(release: Release, track: Track, tracktotal: int, genre: str,
                discogs_id: str | None) -> dict[str, Any]:
     return {
@@ -1076,9 +1092,9 @@ def build_tags(release: Release, track: Track, tracktotal: int, genre: str,
     }
 
 
-def default_out_dir(release: Release) -> Path:
+def default_out_dir(release: Release, root: Path | None = None) -> Path:
     album = f"{release.title} ({release.year})" if release.year else release.title
-    return Path.cwd() / sanitize(release.artist) / sanitize(album)
+    return (root or Path.cwd()) / sanitize(release.artist) / sanitize(album)
 
 
 def print_plan(release: Release, discogs: dict[str, Any] | None, mb_genres: list[str], genre: str,
@@ -1174,19 +1190,7 @@ def run(args: argparse.Namespace) -> None:
         apply_spotify_lengths(tracks, fetch_spotify_lengths(args.spotify))
         info("Track lengths: Spotify")
 
-    discogs = None if args.genre else resolve_discogs(args.discogs_release, release, args.yes)
-    mb_genres: list[str] = []
-    if args.genre:
-        genre = args.genre
-    else:
-        if discogs is None or not discogs.get("styles"):
-            mb_genres = gather_mb_genres(release)
-        result = resolve_genre(discogs.get("genres", []) if discogs else [],
-                               discogs.get("styles", []) if discogs else [],
-                               mb_genres, cfg, release.year or (discogs or {}).get("year"), args.decade)
-        for w in result.warnings:
-            warn(w)
-        genre = confirm_genre(result, cfg, args.genres_file, not (args.yes or args.dry_run))
+    genre, discogs, mb_genres = pick_genre(args, release, cfg)
 
     starts, notes, unpinned = compute_starts(args, tracks, probe)
     multi_disc = len(release.media) > 1
