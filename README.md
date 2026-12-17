@@ -1,7 +1,8 @@
 # album-tagger
 
-Split a whole-album audio file into tagged tracks using MusicBrainz (titles, timings, IDs),
-Discogs (genres) and the Cover Art Archive. Tags target Navidrome and Serato.
+Split a whole-album audio file into tagged tracks, or tag a single recorded track, using
+MusicBrainz (titles, timings, IDs), Discogs (genres) and the Cover Art Archive. Tags target
+Navidrome and Serato.
 
 ## Setup
 
@@ -54,6 +55,23 @@ uv run split_album.py disc2.flac --mbid 1c1f2b0e-... --cue disc2.cue --disc 2
 # Search MusicBrainz from the file's tags, set genre by hand
 uv run split_album.py album.mp3 --genre "Soul/Funk/Disco"
 ```
+
+## Tag a single track
+
+For one recorded track, pass its Spotify track link. Needs the Spotify keys in `.env`.
+
+```sh
+uv run tag_track.py capture.flac --spotify https://open.spotify.com/track/... --root ~/Audio/Staging
+```
+
+- The Spotify ISRC finds the recording in MusicBrainz. The release that best matches the Spotify
+  album (title, disc layout, digital, earliest) supplies the tags.
+- Silence at both ends is trimmed. The run stops if the result is over 5s off Spotify's length.
+  Use `--force` to keep it.
+- Output is `<root>/<Album Artist>/<Album> (<Year>)/NN - Title.ext`, with the cover embedded. No
+  `cover.jpg` is written, so the file can join an album folder that's already on the server.
+- `--mbid` picks the release by hand. `--genre`, `--decade`, `--dry-run` and `--yes` work as in
+  `split_album.py`. Args files work too.
 
 ### Args files
 
