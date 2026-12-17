@@ -70,6 +70,13 @@ uv run tag_track.py capture.flac --spotify https://open.spotify.com/track/... --
   Use `--force` to keep it.
 - Output is `<root>/<Album Artist>/<Album> (<Year>)/NN - Title.ext`, with the cover embedded. No
   `cover.jpg` is written, so the file can join an album folder that's already on the server.
+- `--out` names the exact album folder instead, for one whose name doesn't follow that pattern.
+  The ingest only merges into a folder with the same name:
+
+  ```sh
+  uv run tag_track.py capture.flac --spotify https://open.spotify.com/track/... \
+    --out "~/Audio/Staging/Snoop Dogg/Tha Blue Carpet Treatment"
+  ```
 - `--mbid` picks the release by hand. `--genre`, `--decade`, `--dry-run` and `--yes` work as in
   `split_album.py`. Args files work too.
 
