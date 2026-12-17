@@ -58,27 +58,32 @@ uv run split_album.py album.mp3 --genre "Soul/Funk/Disco"
 
 ## Tag a single track
 
-For one recorded track, pass its Spotify track link. Needs the Spotify keys in `.env`.
+For one recorded track, pass its Discogs release and the track's position. Needs
+`DISCOGS_TOKEN` in `.env`.
 
 ```sh
-uv run tag_track.py capture.flac --spotify https://open.spotify.com/track/... --root ~/Audio/Staging
+uv run tag_track.py capture.flac --discogs-release https://www.discogs.com/release/14574 \
+  --track A --root ~/Audio/Staging
 ```
 
-- The Spotify ISRC finds the recording in MusicBrainz. The release that best matches the Spotify
-  album (title, disc layout, digital, earliest) supplies the tags.
-- Silence at both ends is trimmed. The run stops if the result is over 5s off Spotify's length.
-  Use `--force` to keep it.
+- Tags come from the Discogs release: title, artists, track number, label, catalog number,
+  genre and cover. The original year is the master release's year.
+- `--track` is the position from the Discogs tracklist (`A1`, `B`, `2`). A plain number also
+  counts down the tracklist. Without `--track`, the script lists the tracks and asks.
+- Silence at both ends is trimmed. The run stops if the result is over 5s off the expected length:
+  Spotify's with `--spotify <track link>`, else the tracklist's. Use `--force` to keep it.
 - Output is `<root>/<Album Artist>/<Album> (<Year>)/NN - Title.ext`, with the cover embedded. No
   `cover.jpg` is written, so the file can join an album folder that's already on the server.
+  For a single, the album is the single's release title.
 - `--out` names the exact album folder instead, for one whose name doesn't follow that pattern.
   The ingest only merges into a folder with the same name:
 
   ```sh
-  uv run tag_track.py capture.flac --spotify https://open.spotify.com/track/... \
+  uv run tag_track.py capture.flac --discogs-release https://www.discogs.com/release/... --track 7 \
     --out "~/Audio/Staging/Snoop Dogg/Tha Blue Carpet Treatment"
   ```
-- `--mbid` picks the release by hand. `--genre`, `--decade`, `--dry-run` and `--yes` work as in
-  `split_album.py`. Args files work too.
+- `--mbid` tags from a MusicBrainz release instead, with MusicBrainz IDs. `--genre`, `--decade`,
+  `--dry-run` and `--yes` work as in `split_album.py`. Args files work too.
 
 ### Args files
 
