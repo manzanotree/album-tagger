@@ -4,8 +4,8 @@ Spotify gives the track's ISRC and album. The ISRC finds the recording in
 MusicBrainz, and the release that best matches the Spotify album supplies the
 tags: titles, track number, label, original year and IDs. Genres work as in
 split_album.py. Silence at both ends is trimmed. The file is written to
-<Album Artist>/<Album> (<Year>)/NN - Title.ext with embedded cover art, so it
-sits beside album tracks from split_album.py.
+<Album Artist>/<Album> (<Year>)/NN - Title.ext, or into --out, with embedded
+cover art, so it sits beside album tracks from split_album.py.
 """
 
 from __future__ import annotations
@@ -158,8 +158,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--decade", action="store_true", help="prefix decade for decade_genres (e.g. 80s/Rock)")
     p.add_argument("--min-silence", type=float, default=sa.MIN_SILENCE,
                    help=f"shortest gap in seconds that counts as silence (default {sa.MIN_SILENCE:g})")
-    p.add_argument("--root", type=Path, default=Path.cwd(),
-                   help="folder that gets Artist/Album (Year)/ (default: current folder)")
+    where = p.add_mutually_exclusive_group()
+    where.add_argument("--root", type=Path, default=Path.cwd(),
+                       help="folder that gets Artist/Album (Year)/ (default: current folder)")
+    where.add_argument("--out", type=Path, help="exact album folder, e.g. to match one on the server")
     p.add_argument("--format", choices=["flac", "mp3", "m4a", "same"], default="same")
     p.add_argument("--genres-file", type=Path, default=sa.DEFAULT_GENRES_FILE)
     p.add_argument("--dry-run", action="store_true", help="print the plan and write nothing")
@@ -205,7 +207,7 @@ def run(args: argparse.Namespace) -> None:
 
     multi_disc = len(release.media) > 1
     medium = release.media[track.disc - 1]
-    out_dir = sa.default_out_dir(release, args.root.expanduser())
+    out_dir = args.out.expanduser() if args.out else sa.default_out_dir(release, args.root.expanduser())
     dst = out_dir / sa.track_filename(track, len(medium), multi_disc, mode.ext)
     tags = sa.build_tags(release, track, len(medium), genre, str(discogs["id"]) if discogs else None)
 

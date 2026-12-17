@@ -205,6 +205,19 @@ def test_length_mismatch_aborts(mocked, tmp_path, capsys):
     assert run_tool(mocked, tmp_path, "--force") == 0
 
 
+def test_out_sets_exact_folder(mocked, tmp_path):
+    out = tmp_path / "Sine Wave" / "Test Tones"
+    assert tt.main([str(mocked), "--spotify", TRACK_ID, "--out", str(out), "--genre", "Test Genre",
+                    "--genres-file", str(tmp_path / "none.yaml"), "--yes"]) == 0
+    assert (out / "02 - Tone B.flac").is_file()
+
+
+def test_out_and_root_conflict(mocked, tmp_path):
+    with pytest.raises(SystemExit):
+        tt.main([str(mocked), "--spotify", TRACK_ID, "--out", str(tmp_path / "a"),
+                 "--root", str(tmp_path / "b")])
+
+
 def test_mbid_override(mocked, tmp_path):
     assert run_tool(mocked, tmp_path, "--mbid", OTHER) == 0
     dst = tmp_path / "out" / "Sine Wave" / "Test Tones (1987)" / "01 - Tone A.flac"
