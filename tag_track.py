@@ -1,41 +1,37 @@
-"""Trim and tag a single recorded track using its Spotify link.
+"""Trim and tag a single recorded track from its Discogs release.
 
-Spotify gives the track's ISRC and album. The ISRC finds the recording in
-MusicBrainz, and the release that best matches the Spotify album supplies the
-tags: titles, track number, label, original year and IDs. Genres work as in
-split_album.py. Silence at both ends is trimmed. The file is written to
-<Album Artist>/<Album> (<Year>)/NN - Title.ext, or into --out, with embedded
-cover art, so it sits beside album tracks from split_album.py.
+Tags come from Discogs by default: titles, artists, track number, label,
+catalog number, year (the master's year as the original) and cover art.
+--mbid uses a MusicBrainz release instead. --track picks the track by its
+position (A1, B, 2), or the script asks. Silence at both ends is trimmed and
+the length is checked against Spotify (--spotify) or the tracklist. The file
+goes to <Album Artist>/<Album> (<Year>)/NN - Title.ext, or into --out.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import split_album as sa
 
-MAX_CANDIDATES = 5
 EDGE = sa.SNAP_PAD + 0.05
 TAIL_PAD = 0.1
+
+Choice = tuple[str, sa.Track]
 
 
 @dataclass
 class SpotifyTrack:
     title: str
     artist: str
-    isrc: str
-    disc: int
-    number: int
     length: float
     album_id: str
-    album: str
-    layout: list[int]
 
 
 def spotify_track_id(text: str) -> str:
@@ -49,93 +45,128 @@ def spotify_track_id(text: str) -> str:
 def fetch_spotify_track(arg: str) -> SpotifyTrack:
     headers = {"Authorization": f"Bearer {sa.spotify_token()}"}
     t = sa.get_json(f"{sa.SPOTIFY_API}/tracks/{spotify_track_id(arg)}", None, headers)
-    isrc = (t.get("external_ids") or {}).get("isrc")
-    if not isrc:
-        raise sa.AppError("Spotify has no ISRC for this track. Pass --mbid")
-    album = t["album"]
-    lengths = sa.fetch_spotify_lengths(album["id"])
-    discs = sorted({d for d, _ in lengths})
-    return SpotifyTrack(
-        title=t["name"], artist=", ".join(a["name"] for a in t["artists"]), isrc=isrc,
-        disc=t["disc_number"], number=t["track_number"], length=t["duration_ms"] / 1000,
-        album_id=album["id"], album=album["name"],
-        layout=[sum(1 for d, _ in lengths if d == disc) for disc in discs],
-    )
+    return SpotifyTrack(t["name"], ", ".join(a["name"] for a in t["artists"]),
+                        t["duration_ms"] / 1000, t["album"]["id"])
 
 
-def recording_ids(isrc: str) -> list[str]:
-    try:
-        data = sa.get_json(f"{sa.MB_API}/isrc/{isrc}", {"fmt": "json"})
-    except sa.AppError:
-        return []
-    return [r["id"] for r in data.get("recordings", [])]
+# ---------------------------------------------------------------- Discogs
+
+def discogs_get(path: str) -> dict[str, Any]:
+    if not os.environ.get("DISCOGS_TOKEN"):
+        raise sa.AppError("Discogs needs DISCOGS_TOKEN in .env")
+    return sa.get_json(f"{sa.DISCOGS_API}/{path}", headers=sa.discogs_headers())
 
 
-def browse_releases(recording_id: str) -> list[dict[str, Any]]:
-    releases: list[dict[str, Any]] = []
-    while True:
-        page = sa.get_json(f"{sa.MB_API}/release", {
-            "recording": recording_id, "inc": "release-groups+media",
-            "limit": 100, "offset": len(releases), "fmt": "json"})
-        releases += page.get("releases", [])
-        if not page.get("releases") or len(releases) >= page.get("release-count", 0):
-            return releases
+def discogs_artists(artists: list[dict[str, Any]]) -> str:
+    """Join Discogs credits, using name variations and dropping " (2)" suffixes."""
+    out = ""
+    for i, a in enumerate(artists):
+        out += re.sub(r" \(\d+\)$", "", a.get("anv") or a.get("name", ""))
+        join = (a.get("join") or "").strip()
+        if i < len(artists) - 1:
+            out += ", " if join in ("", ",") else f" {join} "
+    return out
 
 
-def normalize_title(text: str) -> str:
-    """Lowercase, without edition notes like "(Deluxe)" or "- Remastered 2011"."""
-    text = unicodedata.normalize("NFKC", text).lower()
-    text = re.sub(r"\s*[(\[][^)\]]*(edition|deluxe|remaster|expanded|version)[^)\]]*[)\]]", "", text)
-    text = re.sub(r"\s+-\s+.*(edition|deluxe|remaster|expanded|version).*$", "", text)
-    return re.sub(r"[’`]", "'", text).strip()
+def discogs_date(text: str) -> str:
+    """Drop unknown parts: 1994-00-00 becomes 1994."""
+    return re.sub(r"(-00)+$", "", text or "")
 
 
-def rank_releases(releases: list[dict[str, Any]], sp: SpotifyTrack) -> list[dict[str, Any]]:
-    """Best match for the Spotify album first. Earlier keys outweigh later ones."""
-    album = normalize_title(sp.album)
-
-    def key(r: dict[str, Any]) -> tuple:
-        group = r.get("release-group") or {}
-        media = r.get("media") or []
-        return (
-            r.get("status") != "Official",
-            "Compilation" in (group.get("secondary-types") or []),
-            normalize_title(r.get("title", "")) != album,
-            [m.get("track-count") for m in media] != sp.layout,
-            any(m.get("format") != "Digital Media" for m in media),
-            not r.get("date"),
-            r.get("date") or "",
-        )
-    return sorted(releases, key=key)
+def duration_seconds(text: str) -> float | None:
+    parts = (text or "").split(":")
+    if not text or not all(p.isdigit() for p in parts):
+        return None
+    seconds = 0.0
+    for p in parts:
+        seconds = seconds * 60 + int(p)
+    return seconds
 
 
-def find_track(release: sa.Release, sp: SpotifyTrack, recs: list[str]) -> sa.Track | None:
-    tracks = [t for medium in release.media for t in medium]
-    by_recording = [t for t in tracks if t.recording_id in recs]
-    if by_recording:
-        at_spot = [t for t in by_recording if (t.disc, t.number) == (sp.disc, sp.number)]
-        return (at_spot or by_recording)[0]
-    return next((t for t in tracks if (t.disc, t.number) == (sp.disc, sp.number)), None)
+def parse_discogs(data: dict[str, Any], master_year: int | None) -> tuple[sa.Release, list[Choice]]:
+    artist = discogs_artists(data.get("artists", []))
+    labels = data.get("labels") or [{}]
+    date = discogs_date(data.get("released") or str(data.get("year") or ""))
+    choices: list[Choice] = []
+    counts: dict[int, int] = {}
+    for t in data.get("tracklist", []):
+        if t.get("type_", "track") != "track":
+            continue
+        position = t.get("position", "")
+        # Numbered positions keep their number, so 5a and 5b are both track 5. Vinyl sides count up.
+        m = re.fullmatch(r"(?:(?:CD|DVD)?(\d+)[-.])?(\d+)[a-z]?", position, re.IGNORECASE)
+        disc = int(m.group(1)) if m and m.group(1) else 1
+        counts[disc] = int(m.group(2)) if m else counts.get(disc, 0) + 1
+        choices.append((position, sa.Track(
+            disc=disc, number=counts[disc], title=t.get("title", ""),
+            artist=discogs_artists(t["artists"]) if t.get("artists") else artist,
+            artist_ids=[], length=duration_seconds(t.get("duration", "")),
+            recording_id="", track_id="")))
+    unique: dict[tuple[int, int], sa.Track] = {}
+    for _, t in choices:
+        unique.setdefault((t.disc, t.number), t)
+    media = [[t for (d, _), t in unique.items() if d == disc] for disc in sorted(counts)]
+    release = sa.Release(
+        mbid="", title=data.get("title", ""), artist=artist, artist_ids=[], date=date,
+        original_date=str(master_year) if master_year else date,
+        label=re.sub(r" \(\d+\)$", "", labels[0].get("name", "")), catno=labels[0].get("catno", ""),
+        release_group_id="", discogs_ids=[str(data["id"])], media=media)
+    return release, choices
 
 
-def pick_release(sp: SpotifyTrack, recs: list[str]) -> tuple[sa.Release, sa.Track]:
-    """First ranked release with the recording at Spotify's disc and track number."""
-    releases = {r["id"]: r for rec in recs for r in browse_releases(rec)}
-    if not releases:
-        raise sa.AppError(f"MusicBrainz has no releases for ISRC {sp.isrc}. Pass --mbid")
-    ranked = rank_releases(list(releases.values()), sp)
-    fallback = None
-    for candidate in ranked[:MAX_CANDIDATES]:
-        release = sa.fetch_release(candidate["id"])
-        track = find_track(release, sp, recs)
-        if track and (track.disc, track.number) == (sp.disc, sp.number):
-            return release, track
-        if track and fallback is None:
-            fallback = (release, track)
-    if fallback:
-        sa.warn("no release has the track at Spotify's position. Using the best match")
-        return fallback
-    raise sa.AppError("could not place the track on a MusicBrainz release. Pass --mbid")
+def fetch_discogs(arg: str) -> tuple[sa.Release, list[Choice], dict[str, Any]]:
+    release_id = sa.discogs_id_from(arg)
+    if not release_id:
+        raise sa.AppError(f"cannot parse Discogs release from {arg!r}")
+    data = discogs_get(f"releases/{release_id}")
+    master_year = None
+    if data.get("master_id"):
+        try:
+            master_year = discogs_get(f"masters/{data['master_id']}").get("year") or None
+        except sa.AppError as exc:
+            sa.warn(f"Discogs master: {exc}")
+    release, choices = parse_discogs(data, master_year)
+    return release, choices, data
+
+
+def discogs_cover(data: dict[str, Any]) -> bytes | None:
+    images = sorted(data.get("images", []), key=lambda im: im.get("type") != "primary")
+    for im in images[:2]:
+        try:
+            resp = sa.http_get(im["uri"], retries=sa.COVER_RETRIES, timeout=sa.COVER_TIMEOUT)
+        except sa.AppError as exc:
+            sa.warn(f"Discogs cover art: {exc}")
+            return None
+        if resp.status_code == 200 and resp.content:
+            return resp.content
+    return None
+
+
+# ---------------------------------------------------------------- tracks
+
+def mb_choices(release: sa.Release) -> list[Choice]:
+    multi = len(release.media) > 1
+    return [(f"{t.disc}-{t.number}" if multi else str(t.number), t)
+            for medium in release.media for t in medium]
+
+
+def select_track(choices: list[Choice], key: str | None, assume_yes: bool) -> sa.Track:
+    """By position (A1, B, 2-3), else by order in the tracklist. Asks without --track."""
+    if not choices:
+        raise sa.AppError("release has no tracks")
+    if key is None:
+        if assume_yes and len(choices) > 1:
+            raise sa.AppError("pass --track with --yes")
+        options = [f"{pos:>4}  {t.title}  {sa.fmt_time(t.length) if t.length else ''}".rstrip()
+                   for pos, t in choices]
+        return choices[sa.choose("Which track?", options, assume_yes)][1]
+    wanted = key.replace(" ", "").lower()
+    for pos, track in choices:
+        if pos.replace(" ", "").lower() == wanted:
+            return track
+    if key.isdigit() and 1 <= int(key) <= len(choices):
+        return choices[int(key) - 1][1]
+    raise sa.AppError(f"--track {key}: positions are {', '.join(p for p, _ in choices)}")
 
 
 def trim_points(silences: list[tuple[float, float]], duration: float) -> tuple[float, float | None]:
@@ -148,12 +179,15 @@ def trim_points(silences: list[tuple[float, float]], duration: float) -> tuple[f
     return start, end
 
 
+# ---------------------------------------------------------------- main
+
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = sa.ArgsFileParser(description=__doc__.splitlines()[0], fromfile_prefix_chars="@")
     p.add_argument("input_file")
-    p.add_argument("--spotify", required=True, metavar="TRACK", help="Spotify track URL or ID")
-    p.add_argument("--mbid", help="MusicBrainz release ID (found from the ISRC if omitted)")
-    p.add_argument("--discogs-release", help="Discogs release ID or URL")
+    p.add_argument("--discogs-release", help="Discogs release ID or URL (tags, genre and cover)")
+    p.add_argument("--mbid", help="tag from this MusicBrainz release instead")
+    p.add_argument("--track", help="track position on the release, e.g. A1, B or 2")
+    p.add_argument("--spotify", metavar="TRACK", help="Spotify track URL or ID, for the length check")
     p.add_argument("--genre", help="override genre")
     p.add_argument("--decade", action="store_true", help="prefix decade for decade_genres (e.g. 80s/Rock)")
     p.add_argument("--min-silence", type=float, default=sa.MIN_SILENCE,
@@ -171,6 +205,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def run(args: argparse.Namespace) -> None:
+    if not (args.discogs_release or args.mbid):
+        raise sa.AppError("pass --discogs-release (or --mbid)")
     sa.check_tools()
     src = Path(args.input_file)
     if not src.is_file():
@@ -182,25 +218,32 @@ def run(args: argparse.Namespace) -> None:
         sa.warn(f"{args.genres_file} not found. Run build_genre_map.py first for consistent genres")
     cfg = sa.GenreConfig.from_raw(sa.load_genre_config(args.genres_file))
 
-    sp = fetch_spotify_track(args.spotify)
-    recs = recording_ids(sp.isrc)
+    discogs: dict[str, Any] | None = None
     if args.mbid:
         release = sa.fetch_release(args.mbid)
-        track = find_track(release, sp, recs)
-        if track is None:
-            raise sa.AppError(f"release {args.mbid} has no track {sp.disc}-{sp.number}")
-    elif recs:
-        release, track = pick_release(sp, recs)
+        choices = mb_choices(release)
     else:
-        raise sa.AppError(f"MusicBrainz has no recording with ISRC {sp.isrc}. Pass --mbid")
+        release, choices, discogs = fetch_discogs(args.discogs_release)
+    track = select_track(choices, args.track, args.yes)
+    sp = fetch_spotify_track(args.spotify) if args.spotify else None
 
-    genre, discogs, _ = sa.pick_genre(args, release, cfg)
+    if discogs is None:
+        genre, discogs, _ = sa.pick_genre(args, release, cfg)
+    elif args.genre:
+        genre = args.genre
+    else:
+        result = sa.resolve_genre(discogs.get("genres", []), discogs.get("styles", []), [], cfg,
+                                  release.year, args.decade)
+        for w in result.warnings:
+            sa.warn(w)
+        genre = sa.confirm_genre(result, cfg, args.genres_file, not (args.yes or args.dry_run))
 
     silences = sa.detect_silence(src, probe.duration, min_len=args.min_silence)
     start, end = trim_points(silences, probe.duration)
     length = (end if end is not None else probe.duration) - start
-    if abs(length - sp.length) > sa.DURATION_TOLERANCE:
-        msg = f"trimmed file is {sa.fmt_time(length)}, Spotify is {sa.fmt_time(sp.length)}"
+    expected, source = (sp.length, "Spotify") if sp else (track.length, "tracklist")
+    if expected and abs(length - expected) > sa.DURATION_TOLERANCE:
+        msg = f"trimmed file is {sa.fmt_time(length)}, {source} says {sa.fmt_time(expected)}"
         if not args.force:
             raise sa.AppError(f"{msg}. Wrong track? Use --force to continue")
         sa.warn(msg)
@@ -211,12 +254,14 @@ def run(args: argparse.Namespace) -> None:
     dst = out_dir / sa.track_filename(track, len(medium), multi_disc, mode.ext)
     tags = sa.build_tags(release, track, len(medium), genre, str(discogs["id"]) if discogs else None)
 
-    print(f"Spotify:   {sp.artist} - {sp.title}  [{sp.album}, {sp.disc}-{sp.number}, ISRC {sp.isrc}]")
-    print(f"Release:   {release.artist} - {release.title} ({release.year or '?'})  [{release.mbid}]")
+    source_id = f"MusicBrainz {release.mbid}" if args.mbid else f"Discogs r{release.discogs_ids[0]}"
+    print(f"Release:   {release.artist} - {release.title} ({release.year or '?'})  [{source_id}]")
+    if sp:
+        print(f"Spotify:   {sp.artist} - {sp.title}")
     print(f"Genre:     {genre or '-'}")
     print(f"Mode:      {mode.label}")
     print(f"Trim:      {sa.fmt_time(start)} to {sa.fmt_time(end if end is not None else probe.duration)}"
-          f"  ({sa.fmt_time(length)}, Spotify {sa.fmt_time(sp.length)})")
+          f"  ({sa.fmt_time(length)}, {source} {sa.fmt_time(expected) if expected else '?'})")
     print(f"Output:    {dst}\n\nTags:")
     for key, value in tags.items():
         if value not in (None, "", []):
@@ -226,7 +271,14 @@ def run(args: argparse.Namespace) -> None:
     if dst.exists():
         raise sa.AppError(f"already exists: {dst}")
 
-    cover = sa.fetch_cover(release, sp.album_id)
+    if args.mbid:
+        cover = sa.fetch_cover(release, sp.album_id if sp else None)
+    else:
+        cover = discogs_cover(discogs)
+        if cover is None and sp:
+            cover = sa.fetch_spotify_cover(sp.album_id)
+        if cover is None:
+            sa.warn("no cover art")
     out_dir.mkdir(parents=True, exist_ok=True)
     sa.ffmpeg_cut(src, dst, start, end, mode, probe.sample_rate)
     sa.write_tags(dst, tags, cover)
